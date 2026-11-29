@@ -20,7 +20,13 @@ should be set for particular regions of the tree.
 """
 import sys
 import ipaddress
-from collections import namedtuple
+from collections import Counter, namedtuple
+
+
+# Binary asmap format (EncodeASN / DecodeASN) only stores ASNs in
+# [ASN_MIN, ASN_MAX]. Larger numbers need a new format (see sipa/asmap#14).
+ASN_MIN = 1
+ASN_MAX = 33521664
 
 
 def Parse(entries: list):
@@ -34,13 +40,28 @@ def Parse(entries: list):
     Ignoring comments following '#'. Creates an Entry object for each line.
     Maps IPv4 networks into IPv6 space.
 
+    ASNs outside [ASN_MIN, ASN_MAX] are skipped with a warning: the encoder
+    cannot represent them, and they are usually BGP leaks (e.g. AS4100000000).
+
     Args:
         entries: modified in place with the new Entrys.
     """
+    skipped = 0
     for line in sys.stdin:
         line = line.split('#')[0].lstrip(' ').rstrip(' \r\n')
+        if not line:
+            continue
         prefix, asn = line.split(' ')
         assert(len(asn) > 2 and asn[:2] == "AS")
+        asn_num = int(asn[2:])
+        if asn_num < ASN_MIN or asn_num > ASN_MAX:
+            print(
+                "[WARNING] skipping AS%i for %s: ASN outside encoder range %i..%i"
+                % (asn_num, prefix, ASN_MIN, ASN_MAX),
+                file=sys.stderr,
+            )
+            skipped += 1
+            continue
         network = ipaddress.ip_network(prefix)
 
         prefix_len = network.prefixlen
@@ -51,7 +72,12 @@ def Parse(entries: list):
             prefix_len += 96
             net_addr += 0xffff00000000
 
-        entries.append(Entry(prefix_len, net_addr, int(asn[2:])))
+        entries.append(Entry(prefix_len, net_addr, asn_num))
+    if skipped:
+        print(
+            "[WARNING] skipped %i prefix(es) with out-of-range ASNs" % skipped,
+            file=sys.stderr,
+        )
 
 
 Entry = namedtuple('Entry', (
@@ -203,7 +229,10 @@ def EncodeBits(val, minval, bit_sizes) -> [int]:
             return ret
 
     # Couldn't fit val into any of the bit_sizes
-    assert(False)
+    raise ValueError(
+        "value %i does not fit in EncodeBits(minval=%i, bit_sizes=%r)"
+        % (val + minval, minval, bit_sizes)
+    )
 
 def MatchType() -> [int]:
     """
@@ -246,6 +275,13 @@ def EncodeASN(v) -> [int]:
     # values, so we simultaneously want to minimize the number of bitsizes we
     # allow while also minimizing the bit length of the encoded data, which
     # is a trade-off.
+    #
+    # With these sizes the largest encodable ASN is ASN_MAX (33521664).
+    if v < ASN_MIN or v > ASN_MAX:
+        raise ValueError(
+            "ASN %i outside encoder range %i..%i (see sipa/asmap#14)"
+            % (v, ASN_MIN, ASN_MAX)
+        )
     return EncodeBits(v, 1, [15, 16, 17, 18, 19, 20, 21, 22, 23, 24])
 
 def EncodeMatch(v) -> [int]:
@@ -310,17 +346,21 @@ def BuildTree(entries, approx=True):
     tree = UpdateTree(tree, 128, entries)
     return tree
 
-entries: [Entry] = []
-print("[INFO] Loading", file=sys.stderr)
-Parse(entries)
-print("[INFO] Read %i prefixes" % len(entries), file=sys.stderr)
-print("[INFO] Constructing trie", file=sys.stderr)
-tree = BuildTree(entries)
-print("[INFO] Compacting tree", file=sys.stderr)
-tree, _ = CompactTree(tree, True)
-print("[INFO] Computing inner prefixes", file=sys.stderr)
-tree, _, _ = PropTree(tree, True)
+if __name__ == '__main__':
+    entries: [Entry] = []
+    print("[INFO] Loading", file=sys.stderr)
+    Parse(entries)
+    print("[INFO] Read %i prefixes" % len(entries), file=sys.stderr)
+    if not entries:
+        print("[ERROR] no encodable prefixes remain", file=sys.stderr)
+        sys.exit(1)
+    print("[INFO] Constructing trie", file=sys.stderr)
+    tree = BuildTree(entries)
+    print("[INFO] Compacting tree", file=sys.stderr)
+    tree, _ = CompactTree(tree, True)
+    print("[INFO] Computing inner prefixes", file=sys.stderr)
+    tree, _, _ = PropTree(tree, True)
 
-ser = TreeSer(tree, None)
-print("[INFO] Total bits: %i" % (len(ser)), file=sys.stderr)
-sys.stdout.buffer.write(bytes(EncodeBytes(ser)))
+    ser = TreeSer(tree, None)
+    print("[INFO] Total bits: %i" % (len(ser)), file=sys.stderr)
+    sys.stdout.buffer.write(bytes(EncodeBytes(ser)))
